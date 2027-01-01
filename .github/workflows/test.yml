@@ -1,0 +1,22 @@
+name: Test Alexandria
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check browser code
+        run: node --check server/web/app.js
+      - name: Build and run tests
+        run: |
+          cd server
+          cargo test --locked
+          cargo build --locked
+          install -Dm755 target/debug/alexandria bin/alexandria
+          python3 tests/check.py
+          python3 tests/standalone.py

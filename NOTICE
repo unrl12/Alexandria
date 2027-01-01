@@ -1,0 +1,7 @@
+Alexandria
+Copyright 2027 Alexandria contributors
+
+The Rust source adapters include adaptations of work by contributors to
+Keiyoushi extensions-source. See server/sources/NOTICE.md and
+server/sources/LICENSE for attribution and modification details.
+Suwayomi Server is a separately distributed optional runtime.

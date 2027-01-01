@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/server"
+cargo build --release --locked
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/alexandria" bin/alexandria.new
+mv bin/alexandria.new bin/alexandria

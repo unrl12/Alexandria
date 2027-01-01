@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Run Alexandria and supervise its optional, private Java engine."""
+import argparse
+import base64
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+IMAGE = "ghcr.io/suwayomi/suwayomi-server@sha256:7e25953e143c890417d1e69426281c6e8e470cca208b1cbdca684e8236c2bb13"
+BINARY = Path(__file__).resolve().parent / "server/bin/alexandria"
+STATUS = "{downloadStatus{state queue{state}} libraryUpdateStatus{jobsInfo{isRunning}}}"
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+        json.dump(value, out)
+    os.replace(out.name, path)
+
+
+def secret(path):
+    if not path.exists():
+        with path.open("x") as out:
+            out.write(secrets.token_hex(32))
+    return path.read_text().strip()
+
+
+def busy(data):
+    downloads = data["downloadStatus"]
+    return (data["libraryUpdateStatus"]["jobsInfo"]["isRunning"]
+            or downloads["state"] != "STOPPED"
+            or any(item["state"] in ("DOWNLOADING", "QUEUED") for item in downloads["queue"]))
+
+
+class Engine:
+    def __init__(self, config, port, ready, idle):
+        self.name = "alexandria-" + secret(config / "instance")[:12]
+        self.password = secret(config / "java-password")
+        self.port = port
+        self.url = f"http://127.0.0.1:{port}"
+        self.ready = ready
+        self.idle = idle
+        self.container = None
+        self.deadline = 0
+        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        write_json(config / "engines.json", {"suwayomi": {
+            "url": self.url, "username": "alexandria", "password": self.password}})
+
+    def query(self, text):
+        auth = base64.b64encode(("alexandria:" + self.password).encode()).decode()
+        request = urllib.request.Request(self.url + "/api/graphql",
+            json.dumps({"query": text}).encode(),
+            {"Authorization": "Basic " + auth, "Content-Type": "application/json"})
+        with self.http.open(request, timeout=4) as response:
+            result = json.load(response)
+        if result.get("errors"):
+            raise ValueError("Unexpected Java response")
+        return result["data"]
+
+    def running(self):
+        if not self.container:
+            return False
+        state = subprocess.check_output(["docker", "ps", "-q", "--no-trunc",
+            "--filter", "id=" + self.container], timeout=10, text=True)
+        return state.strip() == self.container
+
+    def wake(self):
+        if self.ready.exists():
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=1):
+                    return
+            except OSError:
+                self.ready.unlink(missing_ok=True)
+        if not self.running():
+            command = ["docker", "run", "-d", "--rm", "--name", self.name,
+                "-p", f"127.0.0.1:{self.port}:4567",
+                "-v", self.name + "-library:/home/suwayomi/.local/share/Tachidesk",
+                "-e", "AUTH_MODE=basic_auth", "-e", "AUTH_USERNAME=alexandria",
+                "-e", "AUTH_PASSWORD", "-e", "WEB_UI_ENABLED=false", IMAGE]
+            self.container = subprocess.check_output(command, text=True,
+                env=dict(os.environ, AUTH_PASSWORD=self.password)).strip()
+        self.deadline = time.monotonic() + self.idle
+        for _ in range(45):
+            try:
+                if self.query("{aboutServer{version}}")["aboutServer"]:
+                    self.ready.touch()
+                    print("Java ready", flush=True)
+                    return
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                pass
+            time.sleep(1)
+        raise TimeoutError("Check docker logs " + self.name)
+
+    def stop(self):
+        self.ready.unlink(missing_ok=True)
+        if self.running():
+            subprocess.run(["docker", "stop", "--time", "30", self.container],
+                           stdout=subprocess.DEVNULL, check=True, timeout=45)
+        self.container = None
+        print("Java stopped", flush=True)
+
+    def check_idle(self):
+        if not self.container or time.monotonic() < self.deadline:
+            return
+        self.deadline = time.monotonic() + 30
+        try:
+            if not self.running() or not busy(self.query(STATUS)):
+                self.stop()
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException,
+                subprocess.SubprocessError) as error:
+            print("Java idle check deferred:", type(error).__name__, flush=True)
+
+
+def supervise(server, engine, listener):
+    # A connection is a lease held through the last response byte. Only
+    # foreground traffic resets the timer. Indexing never wakes a cold engine.
+    with selectors.DefaultSelector() as selector:
+        selector.register(listener, selectors.EVENT_READ)
+        while server.poll() is None:
+            for key, _ in selector.select(1):
+                if key.fileobj is listener:
+                    client, _ = listener.accept()
+                    client.settimeout(2)
+                    try:
+                        mode = client.recv(1)
+                        if mode == b'\x01':
+                            engine.wake()
+                        elif mode != b'\x00' or not engine.ready.exists():
+                            client.close()
+                            continue
+                        client.sendall(b'\x01')
+                        selector.register(client, selectors.EVENT_READ, mode)
+                    except (OSError, subprocess.SubprocessError) as error:
+                        client.close()
+                        print("Java request failed:", error, flush=True)
+                else:
+                    if key.data == b'\x01':
+                        engine.deadline = time.monotonic() + engine.idle
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+            if len(selector.get_map()) == 1:
+                engine.check_idle()
+
+
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path.home()/".local/share/alexandria")
+    parser.add_argument("--port", type=int, default=8792)
+    parser.add_argument("--java-port", type=int, default=14567)
+    parser.add_argument("--java-idle-seconds", type=int, default=300)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native-only", action="store_true")
+    mode.add_argument("--pull-java", action="store_true")
+    args = parser.parse_args()
+    if args.java_idle_seconds < 1 or not 1 <= args.port <= 65535 or not 1 <= args.java_port <= 65535:
+        parser.error("Use positive idle seconds and valid TCP ports.")
+    if not args.native_only and args.port == args.java_port:
+        parser.error("Choose different ports for Alexandria and Java.")
+    if not BINARY.is_file():
+        parser.error("Run ./build first.")
+    if not args.native_only and not shutil.which("docker"):
+        parser.error("Install Docker or use --native-only.")
+    if args.pull_java:
+        subprocess.run(["docker", "pull", IMAGE], check=True)
+    os.umask(0o077)
+    root = args.data.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock = (root/"launcher.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        parser.error("Another launcher is using this data directory.")
+    config = root/"config"
+    config.mkdir(exist_ok=True)
+    secret(config/"owner")
+    if not (config/"alexandria.crt").exists():
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","365",
+            "-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout",config/"alexandria.key","-out",config/"alexandria.crt"],check=True,
+            stderr=subprocess.DEVNULL)
+    write_json(config/"site.json",dict(host="localhost",bind=f"127.0.0.1:{args.port}",interval=600,origins=[]))
+    signal.signal(signal.SIGTERM, terminate)
+    env = dict(os.environ, ALEX_HOME=str(root), CREDENTIALS_DIRECTORY=str(config))
+    env.pop("ALEX_JAVA_SOCKET", None)
+    engine = None
+    with tempfile.TemporaryDirectory(prefix="alex-") as tmp, socket.socket(socket.AF_UNIX) as listener:
+        if args.native_only:
+            write_json(config/"engines.json", dict(native_only=True))
+        else:
+            path = Path(tmp)/"java.sock"
+            listener.bind(str(path))
+            listener.listen(32)
+            env["ALEX_JAVA_SOCKET"] = str(path)
+            engine = Engine(config, args.java_port, path.with_suffix(".ready"), args.java_idle_seconds)
+        print(f"Open https://localhost:{args.port}   Owner key file: {config/'owner'}",flush=True)
+        server = subprocess.Popen([BINARY],env=env, start_new_session=True)
+        try:
+            if engine:
+                supervise(server,engine,listener)
+            return server.wait()
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                server.wait(timeout=15)
+            if engine and engine.container:
+                engine.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

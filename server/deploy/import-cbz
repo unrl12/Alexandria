@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""Read-only input, independent page copies. No ZIP member names are extracted."""
+import argparse,sqlite3,os,json,re,zipfile,hashlib,shutil,tempfile,sys,time,stat
+from pathlib import Path
+os.umask(0o077)
+p=argparse.ArgumentParser()
+p.add_argument('root',type=Path)
+p.add_argument('--apply',action='store_true')
+p.add_argument('--map',type=Path,help='JSON object mapping relative CBZ paths to existing chapter IDs')
+args=p.parse_args()
+home=Path(os.environ.get('ALEX_HOME',Path.home()/'.local/share/alexandria'))
+if os.geteuid()==0:sys.exit('Run as the user who launched Alexandria')
+root=args.root.resolve(strict=True)
+if not root.is_dir():sys.exit('Expected a directory')
+mapping=json.loads(args.map.read_text()) if args.map else {}
+db=sqlite3.connect((home/'library.db').as_uri()+'?mode=rw',uri=True,timeout=15)
+def ident(v):return 'L'+hashlib.sha256(v.encode()).hexdigest()[:32]
+def natural(v):return [(1,int(t)) if t.isdigit() else (0,t.casefold()) for t in re.split('([0-9]+)',v)]
+def kind(b):
+ for prefix,m in [(b'\xff\xd8\xff','jpeg'),(b'\x89PNG\r\n\x1a\n','png'),(b'GIF8','gif')]:
+  if b.startswith(prefix):return 'image/'+m
+ if b.startswith(b'RIFF') and b[8:12]==b'WEBP':return 'image/webp'
+ if b[4:12]==b'ftypavif':return 'image/avif'
+ raise ValueError('unsupported image signature')
+def process(path):
+ rel=path.relative_to(root).as_posix()
+ if path.is_symlink() or root not in path.resolve().parents:raise ValueError('unsafe path')
+ if path.stat().st_size>4<<30:raise ValueError('archive exceeds 4 GiB')
+ with path.open('rb') as stream:
+  digest=hashlib.file_digest(stream,'sha256').hexdigest()
+  old=db.execute('SELECT digest FROM imports WHERE path=?',(str(path),)).fetchone()
+  if old:
+   if old[0]!=digest:raise ValueError('changed archive, review before replacing')
+   return 'unchanged'
+  stream.seek(0)
+  with zipfile.ZipFile(stream) as z:
+   pages=sorted([f for f in z.infolist() if not f.is_dir() and '__MACOSX' not in f.filename and not Path(f.filename).name.startswith('.') and Path(f.filename).suffix.lower() in ('.jpg','.jpeg','.png','.gif','.webp','.avif')],key=lambda f:natural(f.filename))
+   if not 1<=len(pages)<=5000 or any(f.file_size>24<<20 or f.flag_bits&1 or f.compress_type not in (0,8) for f in pages):raise ValueError('invalid page count, compression, size or encryption')
+   total=sum(f.file_size for f in pages)
+   if total>4<<30:raise ValueError('expanded archive exceeds 4 GiB')
+   sid=ident('series/'+str(path.parent));cid=mapping.get(rel,ident('book/'+str(path)))
+   if rel in mapping:
+    old=db.execute('SELECT pages FROM chapters WHERE id=? AND substr(id,1,1) IN ("K","S")',(cid,)).fetchone()
+    if not old or old[0] not in (0,len(pages)):raise ValueError('unknown legacy chapter or page count mismatch')
+   if db.execute('SELECT 1 FROM copies WHERE id=?',(cid,)).fetchone():raise ValueError('chapter already mapped')
+   print(rel,cid,len(pages),'pages',total,'bytes')
+   if not args.apply:return 'preview'
+   usage=shutil.disk_usage(home)
+   if usage.free-total<max(1<<30,usage.total//10):raise ValueError('low disk')
+   folder=ident('cbz/'+cid+'/'+digest)
+   parent=home/'native';parent.mkdir(exist_ok=True)
+   with tempfile.TemporaryDirectory(dir=parent) as tmp:
+    types=[]
+    for i,f in enumerate(pages,1):
+     with z.open(f) as file:
+      data=file.read((24<<20)+1)
+     if len(data)!=f.file_size:raise ValueError('invalid size')
+     types.append(kind(data))
+     (Path(tmp)/str(i)).write_bytes(data)
+    (Path(tmp)/'complete.json').write_text(json.dumps(types))
+    os.rename(tmp,parent/folder)
+   now=int(time.time())
+   with db:
+    if rel not in mapping:
+     title=path.parent.name
+     num=re.findall(r'(?i)(?:ch(?:apter)?[. _-]*)?(\d+(?:\.\d+)?)',path.stem)
+     n=float(num[-1]) if num else 0
+     db.execute("INSERT OR IGNORE INTO series(id,title,author,lang,summary,tags,total,origin,changed) VALUES(?,?,'','und','','',0,'Local CBZ',?)",(sid,title,now))
+     db.execute("INSERT INTO chapters(id,sid,name,n,pages,available,edition,stamp,changed) VALUES(?,?,?,?,?,2,'CBZ',?,?)",(cid,sid,path.stem,n,len(types),int(path.stat().st_mtime),now))
+     db.execute("UPDATE series SET total=(SELECT count(*) FROM chapters WHERE sid=?),changed=? WHERE id=?",(sid,now,sid))
+    else:db.execute('UPDATE chapters SET pages=?,available=2 WHERE id=?',(len(types),cid))
+    db.execute('INSERT INTO copies VALUES(?,?,?)',(cid,folder,len(types)))
+    db.execute('INSERT INTO imports VALUES(?,?,?)',(str(path),cid,digest))
+    db.execute('INSERT INTO audit VALUES(?,?)',(now,'Imported '+cid))
+   return 'imported'
+errors=0;count=0
+for path in sorted(root.rglob('*')):
+ if path.suffix.lower()!='.cbz' or not path.is_file():continue
+ count+=1
+ try:print(process(path),path)
+ except Exception as e:print('Failed',path,e,file=sys.stderr);errors+=1
+print(count,'archives,',errors,'errors')
+sys.exit(int(errors>0 or count==0))

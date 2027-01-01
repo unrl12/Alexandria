@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+"""Alexandria-only local snapshot utility. Never follows archive-supplied paths."""
+import argparse, fcntl, os, sqlite3, shutil, pathlib, tempfile, json, time
+from contextlib import closing
+P = pathlib.Path
+os.umask(0o077)
+def snapshot(data, config, dest):
+    dest.mkdir(mode=0o700)
+    with closing(sqlite3.connect((data/'library.db').as_uri()+'?mode=ro', uri=True)) as src, closing(sqlite3.connect(dest/'library.db')) as out:
+        src.backup(out)
+    for name in ('engines.json','site.json','owner'):
+        shutil.copyfile(config/name,dest/name)
+    if (config/'sources.json').is_file():shutil.copyfile(config/'sources.json',dest/'sources.json')
+    validate(dest)
+def validate(src):
+    for name in ('engines.json','site.json','owner','library.db'):
+        if (src/name).is_symlink() or not (src/name).is_file():
+            raise ValueError('Missing or unsafe backup file')
+    with closing(sqlite3.connect((src/'library.db').as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+        if db.execute('pragma integrity_check').fetchone()!=('ok',) or db.execute('pragma user_version').fetchone()!=(1,):
+            raise ValueError('Invalid database or unsupported version')
+        db.execute('SELECT profile,rev FROM progress LIMIT 1')
+    for key in ('engines','site'):
+        json.loads((src/(key+'.json')).read_text())
+    if len((src/'owner').read_text().strip())<32:raise ValueError('Invalid owner secret')
+def restore(data,config,src,rollback):
+    validate(src)
+    if (data/'library.db').exists():snapshot(data,config,rollback)
+    for name in ('library.db','engines.json','site.json','owner','sources.json'):
+        if name=='sources.json' and not (src/name).exists():continue
+        parent=data if name=='library.db' else config
+        with tempfile.NamedTemporaryFile(dir=parent,delete=False) as t:
+            with open(src/name,'rb') as f:shutil.copyfileobj(f,t)
+            st=parent.stat()
+            os.fchown(t.fileno(),st.st_uid,st.st_gid)
+            os.fsync(t.fileno())
+        if name=='library.db':
+            for suffix in ('-wal','-shm','-journal'):
+                (parent/(name+suffix)).unlink(missing_ok=True)
+        os.replace(t.name,parent/name)
+if __name__=='__main__':
+    args=argparse.ArgumentParser()
+    args.add_argument('action',choices=['save','restore'])
+    args.add_argument('directory',type=P)
+    a=args.parse_args()
+    data=P(os.environ.get('ALEX_HOME',P.home()/'.local/share/alexandria')).resolve()
+    config=data/'config'
+    path=a.directory.absolute()
+    with (data/'launcher.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('Stop Alexandria before taking or restoring this snapshot.')
+        if a.action=='save':
+            snapshot(data,config,path)
+        else:
+            validate(path)
+            if input('Replace metadata and pairing keys? Type RESTORE ')!='RESTORE':
+                raise SystemExit(1)
+            rollback=config/('rollback-%d'%time.time())
+            restore(data,config,path,rollback)
+            print('Previous state saved under',rollback)
