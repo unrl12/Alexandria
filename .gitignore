@@ -27,3 +27,9 @@ engines.json
 site.json
 sources.json
 launcher.lock
+
+*.keystore
+*.pfx
+*.dpapi
+*.idsig
+/android/out/

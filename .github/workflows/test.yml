@@ -20,3 +20,18 @@ jobs:
           install -Dm755 target/debug/alexandria bin/alexandria
           python3 tests/check.py
           python3 tests/standalone.py
+          python3 tests/reader_sync.py
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check reader JavaScript
+        run: node --check android/assets/app.js
+      - name: Compile Android client
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+          python3 android/build.py

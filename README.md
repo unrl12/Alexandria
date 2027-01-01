@@ -4,6 +4,10 @@ A self-hosted comic and manga reader for Linux. Import CBZ files, read in your b
 
 [Download v0.4.1](https://github.com/unrl12/Alexandria/releases/tag/v0.4.1) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
+## Android companion
+
+[Download Alexandria Stream](https://github.com/unrl12/Alexandria/releases/tag/stream-v1.2.0) for Android 8+. Pair a reader token with your existing profile to share reading position and bookmarks. The phone needs a reachable, trusted HTTPS endpoint. [Pairing and server setup](android/README.md)
+
 ## Start with a local library
 
 Use a regular Linux account with Python 3.11+, OpenSSL and a modern browser. The prebuilt archive targets x86-64 Linux with glibc 2.34 or newer. Download the Linux archive and SHA256SUMS from the release page, then run:
@@ -77,4 +81,4 @@ To renew the one-year localhost certificate, stop Alexandria, move both `config/
 
 ## Credits
 
-Alexandria is licensed under Apache 2.0. See [NOTICE](NOTICE) and [adapter acknowledgments](server/sources/NOTICE.md). Suwayomi and third-party extensions are separate projects. This release covers the Linux server and web reader.
+Alexandria is licensed under Apache 2.0. See [NOTICE](NOTICE) and [adapter acknowledgments](server/sources/NOTICE.md). Suwayomi and third-party extensions are separate projects. The Android companion is released separately.
